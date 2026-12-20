@@ -5,12 +5,16 @@ name: release
 # signed in-app update (latest.json). Actions minutes are free for public repos.
 #
 # Run: Actions → release → Run workflow (bump the version in the app repo first).
-# Logs here are public: steps never print secrets (GitHub masks them) or source code.
+# Logs here are public, so they stay quiet: install and compile output goes to a file that is
+# uploaded encrypted (artifact build-log-<os>, key LOG_KEY in the app repo's .env), and the
+# clean-logs workflow deletes each run's logs when it finishes. Decrypt:
+#   openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LOG_KEY -in build.log.enc -out build.log
 #
 # Secrets (this repo):
 #   APP_DEPLOY_KEY                     read-only deploy key of OmarKanj/batterybench-app
 #   BB_SUPABASE_URL, BB_SUPABASE_ANON_KEY, BB_LICENSE_PUBLIC_KEY   baked into the app (encrypted)
 #   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD  update signature
+#   LOG_KEY                            encrypts the build log
 on:
   workflow_dispatch:
     inputs:
@@ -65,7 +69,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src
-      - run: pnpm install --frozen-lockfile
+      - name: Install
+        run: pnpm install --frozen-lockfile --reporter=silent > ../build.log 2>&1 || { echo "::error::pnpm install failed (see the encrypted build log)"; exit 1; }
       # Release time baked into the app: the built commit's date. Paid licences cover versions
       # released before their updates_until.
       - name: Version and release time
@@ -83,11 +88,31 @@ jobs:
           for v in BB_SUPABASE_URL BB_SUPABASE_ANON_KEY BB_LICENSE_PUBLIC_KEY TAURI_SIGNING_PRIVATE_KEY; do
             [ -n "${!v}" ] || { echo "::error::secret $v is missing"; exit 1; }
           done
+          set +e
           if [ "$RUNNER_OS" = "macOS" ]; then
-            pnpm --filter batterybench-app tauri build --target universal-apple-darwin
+            pnpm --filter batterybench-app tauri build --target universal-apple-darwin >> ../build.log 2>&1
           else
-            pnpm --filter batterybench-app tauri build
+            pnpm --filter batterybench-app tauri build >> ../build.log 2>&1
           fi
+          rc=$?
+          [ $rc = 0 ] && echo "Build OK" || echo "::error::Build failed (see the encrypted build log)"
+          exit $rc
+      # Full install/build output, encrypted: readable only with LOG_KEY.
+      - name: Encrypt the build log
+        if: always()
+        env:
+          LOG_KEY: ${{ secrets.LOG_KEY }}
+        run: |
+          [ -f ../build.log ] && [ -n "$LOG_KEY" ] || exit 0
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LOG_KEY -in ../build.log -out ../build.log.enc
+          rm ../build.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log-${{ runner.os }}
+          path: build.log.enc
+          if-no-files-found: ignore
+          retention-days: 7
       # Collect the files to publish under predictable names in ../out.
       - name: Collect
         run: |
@@ -105,7 +130,6 @@ jobs:
           fi
           echo "$VERSION" > ../out/version-${RUNNER_OS}.txt
           echo "$BB_RELEASE_TIME" > ../out/time-${RUNNER_OS}.txt
-          ls -la ../out
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ runner.os }}
