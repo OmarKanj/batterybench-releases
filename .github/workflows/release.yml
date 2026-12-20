@@ -1,0 +1,157 @@
+name: release
+
+# Builds BatteryBench from the private app repo and publishes it as a release of this public
+# repo: installers for the website (stable names under releases/latest/download/) and the
+# signed in-app update (latest.json). Actions minutes are free for public repos.
+#
+# Run: Actions → release → Run workflow (bump the version in the app repo first).
+# Logs here are public: steps never print secrets (GitHub masks them) or source code.
+#
+# Secrets (this repo):
+#   APP_DEPLOY_KEY                     read-only deploy key of OmarKanj/batterybench-app
+#   BB_SUPABASE_URL, BB_SUPABASE_ANON_KEY, BB_LICENSE_PUBLIC_KEY   baked into the app (encrypted)
+#   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD  update signature
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "App repo branch, tag or commit to build"
+        default: main
+      notes:
+        description: "Release notes (shown on the release and in the app's update prompt)"
+        default: ""
+      platforms:
+        description: "Platforms (a release should normally have both)"
+        type: choice
+        options: [both, macos, windows]
+        default: both
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        platform: ${{ fromJSON(inputs.platforms == 'both' && '["macos-latest","windows-latest"]' || inputs.platforms == 'macos' && '["macos-latest"]' || '["windows-latest"]') }}
+    runs-on: ${{ matrix.platform }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: OmarKanj/batterybench-app
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          path: src
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: src/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+      - run: pnpm install --frozen-lockfile
+      # Release time baked into the app: the built commit's date. Paid licences cover versions
+      # released before their updates_until.
+      - name: Version and release time
+        run: |
+          echo "BB_RELEASE_TIME=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          echo "VERSION=$(node -p "require('./app/src-tauri/tauri.conf.json').version")" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          BB_SUPABASE_URL: ${{ secrets.BB_SUPABASE_URL }}
+          BB_SUPABASE_ANON_KEY: ${{ secrets.BB_SUPABASE_ANON_KEY }}
+          BB_LICENSE_PUBLIC_KEY: ${{ secrets.BB_LICENSE_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          for v in BB_SUPABASE_URL BB_SUPABASE_ANON_KEY BB_LICENSE_PUBLIC_KEY TAURI_SIGNING_PRIVATE_KEY; do
+            [ -n "${!v}" ] || { echo "::error::secret $v is missing"; exit 1; }
+          done
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            pnpm --filter batterybench-app tauri build --target universal-apple-darwin
+          else
+            pnpm --filter batterybench-app tauri build
+          fi
+      # Collect the files to publish under predictable names in ../out.
+      - name: Collect
+        run: |
+          mkdir -p ../out
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            B=target/universal-apple-darwin/release/bundle
+            cp "$B/macos/BatteryBench.app.tar.gz" "$B/macos/BatteryBench.app.tar.gz.sig" ../out/
+            cp "$B/dmg/BatteryBench_${VERSION}_universal.dmg" ../out/BatteryBench-macOS.dmg
+          else
+            EXE=$(ls target/release/bundle/nsis/*-setup.exe | head -1)
+            MSI=$(ls target/release/bundle/msi/*.msi | head -1)
+            cp "$EXE" "$EXE.sig" ../out/
+            cp "$EXE" ../out/BatteryBench-Windows-Setup.exe
+            cp "$MSI" ../out/BatteryBench-Windows.msi
+          fi
+          echo "$VERSION" > ../out/version-${RUNNER_OS}.txt
+          echo "$BB_RELEASE_TIME" > ../out/time-${RUNNER_OS}.txt
+          ls -la ../out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ runner.os }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  # One job publishes everything, so latest.json is never written by two jobs at once.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: OmarKanj/batterybench-app
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.APP_DEPLOY_KEY }}
+          path: src
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish the release and the in-app update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASES_REPO: ${{ github.repository }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          cd out
+          V=$(cat version-*.txt | sort -u)
+          [ "$(echo "$V" | wc -l)" = 1 ] || { echo "::error::platforms built different versions: $V"; exit 1; }
+          T=$(cat time-*.txt | sort -u | head -1)
+          D=$(node -p "new Date($T * 1000).toISOString()")
+          NOTES=${NOTES:-"BatteryBench $V"}
+          if [ -f BatteryBench.app.tar.gz ]; then
+            node ../src/scripts/publish-update.mjs --version "$V" --platforms darwin-aarch64,darwin-x86_64 \
+              --file BatteryBench.app.tar.gz --sig BatteryBench.app.tar.gz.sig --date "$D" --notes "$NOTES" \
+              --extra BatteryBench-macOS.dmg
+          fi
+          EXE=$(ls *-setup.exe 2>/dev/null | grep -v '^BatteryBench-Windows-Setup.exe$' | head -1 || true)
+          if [ -n "$EXE" ]; then
+            node ../src/scripts/publish-update.mjs --version "$V" --platforms windows-x86_64 \
+              --file "$EXE" --sig "$EXE.sig" --date "$D" --notes "$NOTES" \
+              --extra BatteryBench-Windows-Setup.exe --extra BatteryBench-Windows.msi
+          fi
+          echo "### BatteryBench $V published" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://github.com/${{ github.repository }}/releases/tag/v$V" >> "$GITHUB_STEP_SUMMARY"
